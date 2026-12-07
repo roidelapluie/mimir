@@ -22,6 +22,7 @@ import (
 	"github.com/thanos-io/objstore"
 
 	"github.com/grafana/mimir/pkg/storage/indexheader"
+	streamindex "github.com/grafana/mimir/pkg/storage/indexheader/index"
 )
 
 type planningBucket struct {
@@ -62,7 +63,7 @@ func newPostingsPlanningFixture(tb testing.TB, version int) (*indexheader.Stream
 	tb.Cleanup(func() { require.NoError(tb, bucket.Close()) })
 	id := ulid.MustNew(1, nil)
 	require.NoError(tb, bucket.Upload(ctx, id.String()+"/index", bytes.NewReader(raw)))
-	r, err := indexheader.NewStreamBinaryReader(ctx, id, objstore.WithNoopInstr(bucket), tb.TempDir(), indexheader.Config{Version: indexheader.BinaryFormatV2}, 32, log.NewNopLogger(), indexheader.NewStreamBinaryReaderMetrics(nil))
+	r, err := indexheader.NewStreamBinaryReader(ctx, id, objstore.WithNoopInstr(bucket), tb.TempDir(), indexheader.Config{Version: indexheader.BinaryFormatV2}, streamindex.SamplingConfig{Factor: 32}, log.NewNopLogger(), indexheader.NewStreamBinaryReaderMetrics(nil))
 	require.NoError(tb, err)
 	tb.Cleanup(func() { require.NoError(tb, r.Close()) })
 	bucket.requests.Store(0)

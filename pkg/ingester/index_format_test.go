@@ -50,7 +50,7 @@ func TestIngesterIndexFormat(t *testing.T) {
 			}
 			var samples uint64
 			for _, block := range db.Blocks() {
-				reader, err := index.NewFileReader(filepath.Join(db.db.Dir(), block.Meta().ULID.String(), "index"), index.DecodePostingsRaw)
+				reader, err := index.NewFileReader(filepath.Join(db.prometheusDB().Dir(), block.Meta().ULID.String(), "index"), index.DecodePostingsRaw)
 				require.NoError(t, err)
 				require.Equal(t, expectedVersion, reader.Version())
 				require.NoError(t, reader.Close())

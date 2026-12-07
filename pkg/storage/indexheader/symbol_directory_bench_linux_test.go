@@ -22,7 +22,6 @@ import (
 	streamindex "github.com/grafana/mimir/pkg/storage/indexheader/index"
 	"github.com/grafana/mimir/pkg/storage/indexheader/indexheaderpb"
 	"github.com/grafana/mimir/pkg/storage/tsdb/block"
-	"github.com/grafana/mimir/pkg/util/filepool"
 )
 
 // This is a benchmark-only format prototype, not an extension accepted by the V4 reader.
@@ -33,7 +32,7 @@ type symbolDirectoryFixture struct {
 	dir, file, sidecar string
 	id                 ulid.ULID
 	count              int
-	offsets            []int
+	sparse             streamindex.SparseSymbols
 	directoryOffset    int64
 	directoryBytes     int
 }
@@ -87,16 +86,17 @@ func newSymbolDirectoryFixture(tb testing.TB, tc symbolDirectoryCase) symbolDire
 	require.NoError(tb, os.MkdirAll(blockDir, 0700))
 	f.file = filepath.Join(blockDir, "symbols-v4")
 	require.NoError(tb, os.WriteFile(f.file, section, 0600))
-	factory := streamencoding.NewFilePoolDecbufFactory(f.file, 0, filepool.NewFilePoolMetrics(nil))
-	n, offsets, err := streamindex.SparseValuesFromSymbolsTableWithVersion(tb.Context(), factory, 0, true, index.FormatV4)
+	factory := streamencoding.NewFileDecbufFactory(f.file)
+	sparse, err := streamindex.SparseValuesFromSymbolsTableWithVersion(tb.Context(), factory, 0, true, index.FormatV4)
 	require.NoError(tb, err)
-	require.Equal(tb, f.count, n)
+	require.Equal(tb, f.count, sparse.Count())
 	require.NoError(tb, factory.Close())
-	f.offsets = offsets
+	f.sparse = sparse
+	protoSymbols := streamindex.SparseSymbolsToProto(sparse)
 	directory := append([]byte(nil), "SYMDIR01"...)
 	directory = binary.BigEndian.AppendUint32(directory, 32)
 	directory = binary.BigEndian.AppendUint32(directory, uint32(f.count))
-	for _, off := range offsets {
+	for _, off := range protoSymbols.Offsets {
 		directory = binary.BigEndian.AppendUint64(directory, uint64(off))
 	}
 	directory = binary.BigEndian.AppendUint32(directory, crc32.Checksum(directory, castagnoliTable))
@@ -109,60 +109,60 @@ func newSymbolDirectoryFixture(tb testing.TB, tc symbolDirectoryCase) symbolDire
 	require.NoError(tb, out.Close())
 	f.sidecar = filepath.Join(blockDir, block.SparseIndexHeaderFilename)
 	require.NoError(tb, writeSparseHeaderProtoToDisk(f.sidecar, &indexheaderpb.Sparse{
-		Symbols:             streamindex.SparseSymbolsToProto(f.count, offsets),
+		Symbols:             protoSymbols,
 		PostingsOffsetTable: streamindex.SparsePostingsOffsetsTableToProto(map[string]*streamindex.SparseTableOffsetsForLabel{}, 32),
 	}, log.NewNopLogger()))
 	return f
 }
 
-func (f symbolDirectoryFixture) loadEmbedded() (int, []int, error) {
+func (f symbolDirectoryFixture) loadEmbedded() (streamindex.SparseSymbols, error) {
 	in, err := os.Open(f.file)
 	if err != nil {
-		return 0, nil, err
+		return streamindex.SparseSymbols{}, err
 	}
 	data := make([]byte, f.directoryBytes)
 	_, err = in.ReadAt(data, f.directoryOffset)
 	closeErr := in.Close()
 	if err != nil {
-		return 0, nil, err
+		return streamindex.SparseSymbols{}, err
 	}
 	if closeErr != nil {
-		return 0, nil, closeErr
+		return streamindex.SparseSymbols{}, closeErr
 	}
 	if len(data) < 20 || string(data[:8]) != "SYMDIR01" || binary.BigEndian.Uint32(data[8:]) != 32 || crc32.Checksum(data[:len(data)-4], castagnoliTable) != binary.BigEndian.Uint32(data[len(data)-4:]) {
-		return 0, nil, fmt.Errorf("invalid directory")
+		return streamindex.SparseSymbols{}, fmt.Errorf("invalid directory")
 	}
 	count := int(binary.BigEndian.Uint32(data[12:]))
 	samples := (count + 31) / 32
 	if samples != (len(data)-20)/8 || len(data) != 20+8*samples {
-		return 0, nil, fmt.Errorf("invalid directory size")
+		return streamindex.SparseSymbols{}, fmt.Errorf("invalid directory size")
 	}
 	offsets := make([]int, samples)
 	var previous uint64
 	for i := range offsets {
 		off := binary.BigEndian.Uint64(data[16+i*8:])
 		if off < 12 || off >= uint64(f.directoryOffset)-4 || i > 0 && off <= previous {
-			return 0, nil, fmt.Errorf("invalid symbol offset")
+			return streamindex.SparseSymbols{}, fmt.Errorf("invalid symbol offset")
 		}
 		offsets[i] = int(off)
 		previous = off
 	}
-	return count, offsets, nil
+	return streamindex.NewSparseSymbols(count, offsets)
 }
 
-func (f symbolDirectoryFixture) loaders(tb testing.TB) map[string]func() (int, []int, error) {
-	factory := streamencoding.NewFilePoolDecbufFactory(f.file, 0, filepool.NewFilePoolMetrics(nil))
+func (f symbolDirectoryFixture) loaders(tb testing.TB) map[string]func() (streamindex.SparseSymbols, error) {
+	factory := streamencoding.NewFileDecbufFactory(f.file)
 	tb.Cleanup(func() { require.NoError(tb, factory.Close()) })
-	return map[string]func() (int, []int, error){
-		"scan": func() (int, []int, error) {
+	return map[string]func() (streamindex.SparseSymbols, error){
+		"scan": func() (streamindex.SparseSymbols, error) {
 			return streamindex.SparseValuesFromSymbolsTableWithVersion(tb.Context(), factory, 0, false, index.FormatV4)
 		},
-		"scan_crc": func() (int, []int, error) {
+		"scan_crc": func() (streamindex.SparseSymbols, error) {
 			return streamindex.SparseValuesFromSymbolsTableWithVersion(tb.Context(), factory, 0, true, index.FormatV4)
 		},
-		"sidecar": func() (int, []int, error) {
-			n, o, _, err := LoadSparseIndexHeaderFromDisk(tb.Context(), f.id, f.dir, 32, log.NewNopLogger())
-			return n, o, err
+		"sidecar": func() (streamindex.SparseSymbols, error) {
+			s, _, err := LoadSparseIndexHeaderFromDisk(tb.Context(), f.id, f.dir, streamindex.SamplingConfig{Factor: 32}, log.NewNopLogger())
+			return s, err
 		},
 		"embedded": f.loadEmbedded,
 	}
@@ -172,19 +172,19 @@ func TestSymbolDirectoryPrototype(t *testing.T) {
 	for _, tc := range []symbolDirectoryCase{{name: "empty"}, {name: "boundary", count: 65, width: 64}, {name: "repository", source: "testdata/index_format_v2/index"}} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newSymbolDirectoryFixture(t, tc)
-			factory := streamencoding.NewFilePoolDecbufFactory(f.file, 0, filepool.NewFilePoolMetrics(nil))
+			factory := streamencoding.NewFileDecbufFactory(f.file)
 			defer func() { require.NoError(t, factory.Close()) }()
-			reference, err := streamindex.NewSymbolsTableReader(index.FormatV4, factory, 0, f.count, f.offsets)
+			reference, err := streamindex.NewSymbolsTableReader(index.FormatV4, factory, 0, f.sparse)
 			require.NoError(t, err)
 			for name, load := range f.loaders(t) {
 				t.Run(name, func(t *testing.T) {
-					n, offsets, err := load()
+					sparse, err := load()
 					require.NoError(t, err)
-					require.Equal(t, f.count, n)
-					require.Equal(t, f.offsets, offsets)
-					reader, err := streamindex.NewSymbolsTableReader(index.FormatV4, factory, 0, n, offsets)
+					require.Equal(t, f.count, sparse.Count())
+					require.Equal(t, f.sparse, sparse)
+					reader, err := streamindex.NewSymbolsTableReader(index.FormatV4, factory, 0, sparse)
 					require.NoError(t, err)
-					for i := 0; i < n; i++ {
+					for i := 0; i < sparse.Count(); i++ {
 						want, err := reference.Lookup(uint32(i))
 						require.NoError(t, err)
 						got, err := reader.Lookup(uint32(i))
@@ -198,13 +198,13 @@ func TestSymbolDirectoryPrototype(t *testing.T) {
 			_, err = in.WriteAt([]byte("BAD"), f.directoryOffset)
 			require.NoError(t, err)
 			require.NoError(t, in.Close())
-			_, _, err = f.loadEmbedded()
+			_, err = f.loadEmbedded()
 			require.EqualError(t, err, "invalid directory")
 		})
 	}
 }
 
-var symbolDirectorySink []int
+var symbolDirectorySink streamindex.SparseSymbols
 
 func BenchmarkSymbolDirectory(b *testing.B) {
 	for _, tc := range symbolDirectoryCases() {
@@ -217,11 +217,11 @@ func BenchmarkSymbolDirectory(b *testing.B) {
 					b.ReportAllocs()
 					b.ResetTimer()
 					for i := 0; i < b.N; i++ {
-						n, o, err := load()
-						if err != nil || n != f.count {
-							b.Fatalf("count=%d err=%v", n, err)
+						s, err := load()
+						if err != nil || s.Count() != f.count {
+							b.Fatalf("count=%d err=%v", s.Count(), err)
 						}
-						symbolDirectorySink = o
+						symbolDirectorySink = s
 					}
 				})
 			}
@@ -240,7 +240,7 @@ func TestSymbolDirectoryCold(t *testing.T) {
 		loaders := f.loaders(t)
 		stat, err := os.Stat(f.sidecar)
 		require.NoError(t, err)
-		t.Logf("SIZE %s symbols=%d symbol_bytes=%d embedded_bytes=%d sidecar_bytes=%d retained_offset_bytes=%d", tc.name, f.count, f.directoryOffset, f.directoryBytes, stat.Size(), 8*len(f.offsets))
+		t.Logf("SIZE %s symbols=%d symbol_bytes=%d embedded_bytes=%d sidecar_bytes=%d retained_offset_bytes=%d", tc.name, f.count, f.directoryOffset, f.directoryBytes, stat.Size(), 4*f.sparse.NumOffsets())
 		results := map[string][]int64{}
 		names := []string{"scan", "scan_crc", "sidecar", "embedded"}
 		for run := 0; run < 7; run++ {
@@ -254,11 +254,11 @@ func TestSymbolDirectoryCold(t *testing.T) {
 					require.NoError(t, file.Close())
 				}
 				start := time.Now()
-				n, offsets, err := loaders[name]()
+				s, err := loaders[name]()
 				elapsed := time.Since(start)
 				require.NoError(t, err)
-				require.Equal(t, f.count, n)
-				require.Equal(t, f.offsets, offsets)
+				require.Equal(t, f.count, s.Count())
+				require.Equal(t, f.sparse, s)
 				results[name] = append(results[name], elapsed.Nanoseconds())
 			}
 		}

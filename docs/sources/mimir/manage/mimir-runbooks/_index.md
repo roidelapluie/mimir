@@ -749,6 +749,17 @@ How to **investigate**:
 
 Same as [`MimirCompactorNotCleaningUpBlocks`](#MimirCompactorNotCleaningUpBlocks).
 
+### MimirCompactorNotDiscoveringTenants
+
+This alert fires when a Mimir compactor has not successfully listed the tenants in the bucket for blocks cleanup in the last 6 hours.
+The compactor continues to update the bucket index of the tenants that it already knows, but it doesn't create a bucket index for new tenants.
+
+How to **investigate**:
+
+- Look for errors about listing users in the compactor logs
+- Check the errors and the latency of the `iter` operation in `thanos_objstore_bucket_operation_failures_total` and `thanos_objstore_bucket_operation_duration_seconds`
+- Check if the object storage is slow or rate-limits list requests at the root of the bucket
+
 ### MimirCompactorHasNotUploadedBlocks
 
 This alert fires when a Mimir compactor is not uploading any compacted blocks to the storage since a long time.
@@ -1045,6 +1056,14 @@ How to **investigate**:
   ```
   sum(rate(thanos_objstore_bucket_operation_failures_total{namespace="<namespace>", component="compactor"}[$__rate_interval]))
   ```
+- Check for slow `iter` operations on the bucket. Compactors list the bucket root to discover tenants before they update any bucket index.
+  ```
+  histogram_quantile(1, sum(rate(thanos_objstore_bucket_operation_duration_seconds{namespace="<namespace>", component="compactor", operation="iter"}[$__rate_interval])))
+  ```
+  For more precision, check the compactor cleanup logs. The gap between a run start and its first per-tenant message is the discovery time:
+  ```
+  {namespace="<namespace>", container="compactor", pod="<pod>"} |= "started blocks cleanup and maintenance"
+  ```
 
 How to **fix** it:
 
@@ -1173,10 +1192,13 @@ sum by (job) (
 **Step 3: Check querier saturation (inflight requests)**
 
 ```promql
-# Inflight requests being processed by queriers right now.
-# If this equals the total querier concurrency, queriers are saturated.
-sum by (job) (
-    cortex_query_scheduler_querier_inflight_requests{namespace="<namespace>"}
+# 99th percentile of inflight requests on querier connections, per query component.
+# A request counts in each query component that it reads. A strong read consistency
+# request also counts in the strong-read-consistency component. Do not add the components.
+# If one component equals the total querier concurrency, that component holds every querier slot.
+# This check does not find a load that splits across components, because the metric has no series for the total.
+sum by (job, query_component) (
+    cortex_query_scheduler_querier_inflight_requests{namespace="<namespace>", quantile="0.99"}
 )
 ```
 
@@ -1235,6 +1257,14 @@ How to **investigate**:
     - Fixing this will require changes to the application code
   - `other`
     - Check both Mimir and cache logs to find more details
+
+### MimirCacheSetMultiErrors
+
+This alert fires if the Mimir cache client is experiencing a high error rate for items as part of a `setmulti` batch operation against a specific cache.
+
+How to **investigate**:
+
+- _See [`MimirCacheRequestErrors`](#MimirCacheRequestErrors)_
 
 ### MimirProvisioningTooManyWrites
 
@@ -2257,12 +2287,22 @@ How it **works**:
 - The block-builder periodically consumes data from a Kafka topic and processes the consumed data into TSDB blocks.
 - It compacts and uploads the produced TSDB blocks to object storage.
 - If the block-builder encounters issues while compacting or uploading the blocks, it reports the failure metric, which then triggers the alert.
+- When `-block-builder.verify-blocks-before-upload` is enabled, the block-builder also verifies the index of each block before uploading it. The checks are the ones the compactor runs on its source blocks: out-of-order labels, out-of-order chunks, and chunks outside the block time range. A block that fails verification isn't uploaded, fails the job, and is reported by both the failure metric and `cortex_blockbuilder_tsdb_block_verification_failed_total`.
 
 How to **investigate**:
 
 - Explore the block-builder logs to check what errors are there.
+- Check whether `cortex_blockbuilder_tsdb_block_verification_failed_total` increased, or look for `msg="block verification failed"` in the block-builder logs. If so, the block-builder built a corrupt block, and the failure isn't caused by object storage. The log line includes the partition, the job ID, the block ID, and the verification error, which names the check that failed.
 
 Data recovery / temporary mitigation: Refer the runbook for `MimirBlockBuilderNoCycleProcessing` above.
+
+If a block failed verification:
+
+- Don't disable `-block-builder.verify-blocks-before-upload` to unblock the partition. Doing so uploads the corrupt block, and a block with out-of-order labels stops compaction for the tenant until it's marked `no-compact`.
+- The block-builder-scheduler retries the failed job automatically once its lease expires, possibly on a different worker. Until a retry succeeds, some of the job's data may be missing from object storage for the tenants on the partition. If a retry succeeds, no further action is needed for the data.
+- To check whether a retry succeeded, search the block-builder logs for the job ID. A later `msg="marking job as completed"` log line means it did. If the same job keeps failing, [`MimirBlockBuilderPersistentJobFailure`](#mimirblockbuilderpersistentjobfailure) also fires.
+- If failures of different jobs keep coming from the same node, suspect the node's hardware. Check its kernel logs for memory or disk errors, and cordon and drain it.
+- If the same job keeps failing on different workers, the cause is likely the data or a bug. Temporarily increase the Kafka topic retention to prevent data loss, and report the verification error, partition, and job ID to the Mimir maintainers.
 
 ### MimirBlockBuilderHasNotShippedBlocks
 
@@ -2431,6 +2471,25 @@ This shouldn't happen in normal circumstances and is most likely indicative of a
 
 - Immediately scale out ingesters to the number of active partitions to consume the data.
 - Check that the ingester shutdowns are working as expected. When ingesters are downscaled, they should set their partition as INACTIVE before shutting down. Ingesters are most likely the cause of this issue.
+
+### MimirIngesterPartitionsNearDerivedTokensMax
+
+This alert fires when the highest ID of a partition using derived tokens in the ingester partition ring is close to the lowest `-ingester.partition-ring.max-derived-token-partitions` value set on the components that read the partition ring.
+
+How it works:
+
+- Ingesters with `-ingester.partition-ring.use-derived-tokens` enabled do not store their partition tokens in the ring. Other components calculate the tokens from the partition ID.
+- At startup, each component that reads the partition ring generates the tokens for partition IDs lower than `-ingester.partition-ring.max-derived-token-partitions`. This is done at startup for a partition ring reader as it is expensive to generate partition tokens on the fly, each time the ring increases in size.
+
+Why it is bad to reach the maximum:
+
+- Ingesters with a partition ID at or above the maximum fail to start. Partition ring readers fail when the ring has a partition with derived tokens and an ID at or above their maximum. They crash-loop until the partition is removed or the maximum is increased.
+
+How to **investigate**:
+
+- Check the `cortex_partition_ring_max_derived_token_partitions` metric to find the lowest maximum, and the components that use it.
+- If the maximum is lower on some components, apply the same value to all components that read the partition ring.
+- If ingesters scale up close to the maximum, increase `-ingester.partition-ring.max-derived-token-partitions` on all components that read the partition ring and ingesters, before ingesters scale up further.
 
 ### MimirUsageTrackerSnapshotUploadFailing
 
@@ -3007,6 +3066,20 @@ How to **fix** it:
 When you configure `-ingester.error-sample-rate` to a value of `N` that is greater than `0`, only every `Nth` error is logged.
 {{< /admonition >}}
 
+### err-mimir-tenant-metadata-too-long
+
+This error can only be returned when both the experimental compartments (`-compartments.enabled=true`) and the usage-tracker (`-usage-tracker.enabled=true`) are enabled. It occurs when the distributor rejects a write request because the tenant metadata in the tenant ID is too long.
+
+How it **works**:
+
+- Tenant metadata is the list of `:key=value` pairs after the tenant ID, for example `tenant-1:source=example`. It can be at most 64 bytes long.
+- When compartments are enabled, the distributor adds the read compartment ID of each series to the tenant metadata, as `:rc=<id>`, to track the active series of each read compartment in the usage-tracker.
+- To leave room for the read compartment ID, the distributor rejects write requests whose tenant metadata is longer than 64 bytes minus the length of the longest `:rc=<id>` pair, which depends on `-compartments.read.num-compartments`. The 4xx status code is used to ensure the client will not retry a request which will consistently fail.
+
+How to **fix** it:
+
+- Configure the client writing to Mimir to send shorter tenant metadata. Clients pass the tenant metadata in the `X-Scope-OrgID` header, using the format `tenantID:key1=value1:key2=value2`. Shorten or remove some of the `key=value` pairs in the sent headers.
+
 ### err-mimir-max-series-per-user
 
 This error occurs when the number of in-memory series for a given tenant exceeds the configured limit.
@@ -3038,7 +3111,7 @@ How to **fix** it:
 - Investigate if the high number of series exposed for the affected metric name is legit.
 - Consider reducing the cardinality of the affected metric, by tuning or removing some of its labels.
 - Consider increasing the per-tenant limit by using the `-ingester.max-global-series-per-metric` option.
-- Consider excluding specific metric names from this limit's check by using the `-ingester.ignore-series-limit-for-metric-names` option (or `max_global_series_per_metric` in the runtime configuration).
+- Consider excluding specific metric names from this limit's check by using the `-ingester.ignore-series-limit-for-metric-names` option (or `ignore_series_limit_for_metric_names` in the `ingester` block of the configuration file).
 
 {{< admonition type="note" >}}
 When you configure `-ingester.error-sample-rate` to a value of `N` that is greater than `0`, only every `Nth` error is logged.
@@ -3054,7 +3127,7 @@ Metric metadata is stored in the ingesters memory, so the higher the number of m
 
 Mimir has a per-tenant limit of the number of metric names that have metadata attached.
 This limit is used to protect the whole system’s stability from potential abuse or mistakes.
-To configure the limit on a per-tenant basis, use the `-ingester.max-global-series-per-user` option (or `max_global_metadata_per_user` in the runtime configuration).
+To configure the limit on a per-tenant basis, use the `-ingester.max-global-metadata-per-user` option (or `max_global_metadata_per_user` in the runtime configuration).
 
 How to **fix** it:
 
@@ -3075,13 +3148,13 @@ However, there could be some edge cases where the same metric name has a differe
 In these edge cases, different applications would expose different metadata for the same metric name.
 
 This limit is used to protect the whole system’s stability from potential abuse or mistakes, in case the number of metadata variants for a given metric name grows indefinitely.
-To configure the limit on a per-tenant basis, use the `-ingester.max-global-series-per-metric` option (or `max_global_metadata_per_metric` in the runtime configuration).
+To configure the limit on a per-tenant basis, use the `-ingester.max-global-metadata-per-metric` option (or `max_global_metadata_per_metric` in the runtime configuration).
 
 How to **fix** it:
 
 - Check the metadata for the affected metric name, querying the `/api/v1/metadata?metric=<name>` API endpoint (replace `<name>` with the metric name).
 - If the different metadata is unexpected, consider fixing the discrepancy in the instrumented applications.
-- If the different metadata is expected, consider increasing the per-tenant limit by using the `-ingester.max-global-series-per-metric` option (or `max_global_metadata_per_metric` in the runtime configuration).
+- If the different metadata is expected, consider increasing the per-tenant limit by using the `-ingester.max-global-metadata-per-metric` option (or `max_global_metadata_per_metric` in the runtime configuration).
 
 {{< admonition type="note" >}}
 When you configure `-ingester.error-sample-rate` to a value of `N` that is greater than `0`, only every `Nth` error is logged.
@@ -3388,9 +3461,9 @@ How it **works**:
 
 - The distributor shards a write request into N partitions, where N is the tenant partitions shard size.
 - For each partition, the write request data is encoded into one or more Kafka records.
-- The maximum size of a Kafka record is hardcoded, so the per-partition write request data is automatically split into multiple Kafka records in order to ingest large write requests.
+- The producer automatically splits per-partition write request data into Kafka records, targeting `-ingest-storage.kafka.producer-max-record-size-bytes`. The batch and complete Produce request sizes are bounded by `-ingest-storage.kafka.producer-max-batch-size-bytes` and `-ingest-storage.kafka.producer-max-request-size-bytes`. Refer to [Producer size limits](../../configure/configure-kafka-backend/#producer-size-limits) for configuration guidance.
 - A single timeseries or metadata is the smallest splittable unit, which means that a single timeseries or metadata entry can't be split into multiple Kafka records.
-- If the write request contains a single timeseries or metadata entry whose size is bigger than the Kafka record size limit, then the ingestion of the write request will fail and the distributor will return a 4xx HTTP status code. The 4xx status code is used to ensure the client will not retry a request which will consistently fail.
+- A single timeseries or metadata entry can exceed the record size target if it still fits in a batch accepted by the producer and the broker. If the entry is too large to fit, the distributor rejects the write request with a 4xx HTTP status code so the client does not retry a request that will consistently fail.
 
 How to **fix** it:
 
@@ -3954,10 +4027,26 @@ will remain in the `Terminated` state. This is harmless and will remain there un
 
 This means a sample with the same timestamp as the latest one was received with a different value. The number of occurrences is recorded in the `cortex_discarded_samples_total` metric with the label `reason="new-value-for-timestamp"`.
 
+Samples that exactly duplicate an already-stored sample are dropped without an error or log line. Refer to [Samples discarded with reason same-value-for-timestamp](#samples-discarded-with-reason-same-value-for-timestamp).
+
 Possible reasons for this are:
 
 - Incorrect relabelling rules can cause a label to be dropped from a series so that multiple series have the same labels. If these series were collected from the same target they will have the same timestamp.
 - The exporter being scraped sets the same timestamp on every scrape. Note that exporters should generally not set timestamps.
+- Multiple processes exporting metrics with the same identity (for example, prefork workers missing a `service.instance.id` resource attribute in OTLP setups), so their samples collide on the same series.
+
+## Samples discarded with reason same-value-for-timestamp
+
+This means a sample was received that exactly duplicates an already-stored sample of the same series: same timestamp and same value. These samples are dropped silently: the client receives a successful response and no log line is emitted. The number of occurrences is recorded in the `cortex_discarded_samples_total` metric with the label `reason="same-value-for-timestamp"`, and the drops are attributed per series in cost attribution when it's enabled.
+
+Possible reasons for this are:
+
+- Clients or shippers retrying, or double-sending, remote-write requests.
+- Multiple processes exporting identical metrics with the same identity, for example, prefork workers missing a `service.instance.id` resource attribute in OTLP setups.
+- With ingest storage enabled, ingesters can re-process recent Kafka records after a restart or a partition rebalance, and the replayed samples are discarded with this reason. Bursts following ingester rollouts are expected and don't indicate a client problem.
+- With OTLP start times or created timestamps, Mimir writes a synthetic zero sample at a series' start timestamp. If the series already has a sample there, the zero is dropped and can be counted with this reason even though the client never sent it, so a small reconciliation gap against received samples is expected for such tenants.
+
+These discards are harmless because the sample's value is already stored. A sustained high rate indicates duplicated client traffic that is wasting write-path resources.
 
 ## Investigating query evaluation issues
 
@@ -4015,6 +4104,14 @@ Use `evaluation stats` when asking:
 
 Range and instant queries log every stat attribute in the list below. Remote read, series, cardinality, active series, and label requests log only the stats that their code paths can set. For example, label names and label values requests do not log `fetched_series_count`, `sharded_queries`, or `samples_processed`, but do log `results_cache_hit_bytes` and `results_cache_miss_bytes`. Other endpoints log every stat attribute.
 
+Enable `-query-frontend.query-stats-memory-tracking-enabled` together with query stats to record process memory at the start of the frontend handler, before it parses the request, and again when it reports query stats. The second sample follows response writing, including a failed write, or a downstream error. It precedes deferred response cleanup. Outer HTTP middleware runs before the first sample.
+
+The log also records the number of in-flight frontend HTTP requests at entry and when reporting query stats. Both counts include the current request and requests from all tenants. They exclude downstream sub-requests. The counts and memory samples are taken separately, so concurrent requests can start or finish between them.
+
+These snapshots include all concurrent work in the process. Their difference is not memory allocated by the query, and neither sample measures its peak memory. Go heap bytes include objects that have not yet been collected. Go runtime bytes measure memory mapped by the runtime, including released heap address space, and exclude mappings made outside the runtime. They are not RSS or container memory usage. No garbage collection is forced.
+
+The same samples are exposed in native histograms `cortex_query_frontend_process_go_heap_bytes` and `cortex_query_frontend_process_go_runtime_bytes`, with `phase="before"` or `phase="after"`. These distributions are weighted by requests, not by time. A request that exits before query stats are reported, such as a malformed request, contributes only a before sample. Memory tracking is disabled by default and does not limit or reject queries.
+
 When looking at `msg="query stats"` consider the following attributes;
 
 - status, err — indicates success or failure with an error message indicating the failure reason
@@ -4033,6 +4130,16 @@ When looking at `msg="query stats"` consider the following attributes;
 - response_size_bytes — size of the HTTP response body
 - response_series_count — total number of series in the response
 - response_samples_count — total number of samples in the response
+- remoteResponseSeriesCount — series metadata entries sent by queriers to the query-frontend, summed from received remote evaluation completion stats. Each scalar or string result counts as one series.
+- remoteResponseSamplesCount — float and native histogram samples sent by queriers, summed from received remote evaluation completion stats. Each histogram or string result counts as one sample, and each scalar value counts as one sample.
+- remoteResponseSeriesBytes — uncompressed protobuf payload bytes in querier series metadata messages, summed from received remote evaluation completion stats.
+- remoteResponseSamplesBytes — uncompressed protobuf payload bytes in querier instant-vector, range-vector, scalar, and string messages, summed from received remote evaluation completion stats.
+- process_go_heap_bytes_before — process Go heap bytes at handler entry, when memory tracking is enabled
+- process_go_heap_bytes_after — process Go heap bytes when reporting query stats, when memory tracking is enabled
+- process_go_runtime_bytes_before — bytes mapped by the Go runtime at handler entry, when memory tracking is enabled
+- process_go_runtime_bytes_after — bytes mapped by the Go runtime when reporting query stats, when memory tracking is enabled
+- inflight_requests_before — in-flight frontend HTTP requests at handler entry, including this request, when memory tracking is enabled
+- inflight_requests_after — in-flight frontend HTTP requests when reporting query stats, including this request, when memory tracking is enabled
 - queue_time_seconds — time spent waiting in the query scheduler queue
 - query_wall_time_seconds — time spent actually executing the query
 - encode_time_seconds — time spent serialising the result to JSON
@@ -4067,6 +4174,22 @@ When looking at `msg="evaluation stats"` consider the following attributes;
 - start, end, step - the query time range and step interval
 - timeRangeType - instant vs range query
 - estimatedPeakMemoryConsumption - estimated peak heap bytes used during evaluation of this query
+- remoteResponseSeriesCount - series metadata entries sent by the querier for one remote evaluation sub-request to the query-frontend. Each scalar or string result counts as one series.
+- remoteResponseSamplesCount - float and native histogram samples sent by the querier for that sub-request. Each native histogram counts as one sample, regardless of its bucket count. Scalar values count as samples, and a string result counts as one sample.
+- remoteResponseSeriesBytes - uncompressed protobuf payload bytes in series metadata messages sent by the querier for that sub-request.
+- remoteResponseSamplesBytes - uncompressed protobuf payload bytes in instant-vector, range-vector, scalar, and string messages sent by the querier for that sub-request.
+
+These four remote response fields describe data flowing from queriers to the query-frontend. Querier `evaluation stats` lines report each remote evaluation sub-request, and frontend `query stats` lines aggregate the completion stats received for the user query. The separate `response_series_count` and `response_samples_count` fields describe the final response to the user.
+The byte counts include payload fields such as node indexes and step timestamps, but exclude the enclosing response wrappers, completion and error messages, compression, and transport overhead.
+Scalar and string results contribute to `remoteResponseSamplesBytes` only because they have no series metadata message.
+An error-free stream write increments the stats. This does not confirm that the query-frontend received the message.
+
+Use the remote response fields on the frontend `query stats` line for the aggregated view, or sum them from querier `msg="evaluation stats"` lines with the same `root_query_id` for the per-sub-request view. Filter by component and message when aggregating logs to avoid counting both views.
+The counts include repeated series across evaluated nodes and samples repeated across overlapping range-vector steps.
+Failed evaluations report the stats accumulated before the failure. Messages whose writes return an error are excluded, even if they reached the query-frontend.
+Evaluations that terminate without logging, such as when a querier is killed, are missing from the sum.
+The frontend totals exclude sub-requests whose completion stats it did not receive, including failed evaluations. Older queriers that do not send these fields also contribute no remote response stats.
+These stats measure response volume, not distinct series or peak query-frontend memory usage.
 
 **Ingester or Store-Gateway Issues**
 
@@ -4100,7 +4223,7 @@ In the case of an ingester or store-gateway being `OOMKilled`, if you have the "
   - On multi-tenant Mimir clusters with **shuffle-sharding for queriers enabled**, you may consider to temporarily increase the shard size for affected tenants: be aware that this could affect other tenants too, reducing resources available to run other tenant queries. Alternatively, you may choose to do nothing and let Mimir return errors for that given user once the per-tenant queue is full.
   - On multi-tenant Mimir clusters with **query-sharding enabled** and **more than a few tenants** being affected: The workload exceeds the available downstream capacity. Scaling of queriers and potentially store-gateways should be considered.
   - On multi-tenant Mimir clusters with **query-sharding enabled** and **only a single tenant** being affected:
-    - Verify if the particular queries are hitting edge cases, where query-sharding is not benefical, by getting traces from the `Mimir / Slow Queries` dashboard and then look where time is spent. If time is spent in the query-frontend running PromQL engine, then it means query-sharding is not beneficial for this tenant. Consider disabling query-sharding or reduce the shard count using the `query_sharding_total_shards` override.
+    - Verify if the particular queries are hitting edge cases, where query-sharding is not beneficial, by getting traces from the `Mimir / Slow Queries` dashboard and then look where time is spent. If time is spent in the query-frontend running PromQL engine, then it means query-sharding is not beneficial for this tenant. Consider disabling query-sharding or reduce the shard count using the `query_sharding_total_shards` override.
     - Otherwise and only if the queries by the tenant are within reason representing normal usage, consider scaling of queriers and potentially store-gateways.
   - On a Mimir cluster with **querier auto-scaling enabled** after checking the health of the existing querier replicas, check to see if the auto-scaler has added additional querier replicas or if the maximum number of querier replicas has been reached and is not sufficient and should be increased.
 

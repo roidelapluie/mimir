@@ -8,11 +8,11 @@ package index
 import (
 	"fmt"
 	"hash/crc32"
+	"math"
 	"os"
 	"path"
 	"testing"
 
-	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/prometheus/tsdb/encoding"
 	"github.com/prometheus/prometheus/tsdb/index"
 	"github.com/stretchr/testify/require"
@@ -20,7 +20,7 @@ import (
 	"github.com/thanos-io/objstore/providers/filesystem"
 
 	streamencoding "github.com/grafana/mimir/pkg/storage/indexheader/encoding"
-	"github.com/grafana/mimir/pkg/util/filepool"
+	"github.com/grafana/mimir/pkg/storage/indexheader/indexheaderpb"
 	"github.com/grafana/mimir/pkg/util/test"
 )
 
@@ -67,8 +67,7 @@ func testSymbols(t *testing.T, version int) {
 		require.NoError(t, bkt.Close())
 	})
 
-	reg := prometheus.WrapRegistererWithPrefix("indexheader_", prometheus.NewPedanticRegistry())
-	diskDecbufFactory := streamencoding.NewFilePoolDecbufFactory(filePath, 0, filepool.NewFilePoolMetrics(reg))
+	diskDecbufFactory := streamencoding.NewFileDecbufFactory(filePath)
 	bucketDecbufFactory := streamencoding.NewBucketDecbufFactory(instBkt, "index")
 
 	factories := map[string]streamencoding.DecbufFactory{
@@ -78,16 +77,16 @@ func testSymbols(t *testing.T, version int) {
 
 	for factoryName, decbufFactory := range factories {
 		t.Cleanup(func() { require.NoError(t, decbufFactory.Close()) })
-		allSymbolsCount, sparseOffsets, err := SparseValuesFromSymbolsTableWithVersion(t.Context(), decbufFactory, symbolsStart, true, version)
+		sparseSymbols, err := SparseValuesFromSymbolsTableWithVersion(t.Context(), decbufFactory, symbolsStart, true, version)
 		require.NoError(t, err)
 
 		s, err := NewSymbolsTableReader(
-			version, decbufFactory, symbolsStart, allSymbolsCount, sparseOffsets,
+			version, decbufFactory, symbolsStart, sparseSymbols,
 		)
 		require.NoError(t, err)
 
-		// We store only 4 SparseTableOffsets to symbols.
-		require.Len(t, s.sparseSymbolsOffsets, 4)
+		// We store only 4 sampled symbols offsets.
+		require.Equal(t, 4, s.sparseSymbols.NumOffsets())
 
 		t.Run(fmt.Sprintf("Lookup/DecbufFactory=%s", factoryName), func(t *testing.T) {
 			for i := 99; i >= 0; i-- {
@@ -111,7 +110,7 @@ func testSymbols(t *testing.T, version int) {
 
 		t.Run(fmt.Sprintf("ForEachSymbol/DecbufFactory=%s", factoryName), func(t *testing.T) {
 			// Use ForEachSymbol to build an offset -> symbol mapping and ensure
-			// that it matches the expected SparseTableOffsets and symbols.
+			// that it matches the expected sampled offsets and symbols.
 			var symbols []string
 			expected := make(map[uint32]string)
 			for i := 99; i >= 0; i-- {
@@ -168,4 +167,15 @@ func testSymbols(t *testing.T, version int) {
 		})
 	}
 
+}
+
+func TestSparseSymbolsFromProto(t *testing.T) {
+	sparseSymbols, err := SparseSymbolsFromProto(&indexheaderpb.Symbols{Offsets: []int64{8, 100}, SymbolsCount: 64})
+	require.NoError(t, err)
+	require.Equal(t, 64, sparseSymbols.Count())
+	require.Equal(t, 2, sparseSymbols.NumOffsets())
+	require.Equal(t, 100, sparseSymbols.tableOffset(1))
+
+	_, err = SparseSymbolsFromProto(&indexheaderpb.Symbols{Offsets: []int64{8, math.MaxUint32 + 5}, SymbolsCount: 64})
+	require.EqualError(t, err, "sparse index-header symbols table offset 4294967300 out of bounds")
 }

@@ -23,6 +23,8 @@ import (
 	"github.com/prometheus/prometheus/tsdb/index"
 	"github.com/stretchr/testify/require"
 	"github.com/thanos-io/objstore"
+
+	streamindex "github.com/grafana/mimir/pkg/storage/indexheader/index"
 )
 
 type v4PlanningBucket struct {
@@ -89,7 +91,7 @@ func newPostingsValuesFixture(tb testing.TB, version, headerVersion int, values 
 	id := ulid.MustNew(1, nil)
 	require.NoError(tb, bucket.Upload(ctx, id.String()+"/index", bytes.NewReader(raw)))
 	bucket.headerDir = tb.TempDir()
-	r, err := NewStreamBinaryReader(ctx, id, objstore.WithNoopInstr(bucket), bucket.headerDir, Config{Version: headerVersion}, 32, log.NewNopLogger(), NewStreamBinaryReaderMetrics(nil))
+	r, err := NewStreamBinaryReader(ctx, id, objstore.WithNoopInstr(bucket), bucket.headerDir, Config{Version: headerVersion}, streamindex.SamplingConfig{Factor: 32}, log.NewNopLogger(), NewStreamBinaryReaderMetrics(nil))
 	require.NoError(tb, err)
 	tb.Cleanup(func() { require.NoError(tb, r.Close()) })
 	bucket.requests.Store(0)
@@ -219,7 +221,7 @@ func BenchmarkPostingsReaderOpen(b *testing.B) {
 				metrics := NewStreamBinaryReaderMetrics(nil)
 				b.ReportAllocs()
 				for b.Loop() {
-					r, err := NewStreamBinaryReader(b.Context(), ulid.MustNew(1, nil), objstore.WithNoopInstr(bucket), bucket.headerDir, Config{Version: BinaryFormatV2}, 32, log.NewNopLogger(), metrics)
+					r, err := NewStreamBinaryReader(b.Context(), ulid.MustNew(1, nil), objstore.WithNoopInstr(bucket), bucket.headerDir, Config{Version: BinaryFormatV2}, streamindex.SamplingConfig{Factor: 32}, log.NewNopLogger(), metrics)
 					if err != nil {
 						b.Fatal(err)
 					}
@@ -251,7 +253,7 @@ func BenchmarkPostingsRetainedMetadata(b *testing.B) {
 			runtime.ReadMemStats(&before)
 			b.ResetTimer()
 			for range b.N {
-				r, err := NewStreamBinaryReader(b.Context(), ulid.MustNew(1, nil), objstore.WithNoopInstr(bucket), bucket.headerDir, Config{Version: BinaryFormatV2}, 32, log.NewNopLogger(), metrics)
+				r, err := NewStreamBinaryReader(b.Context(), ulid.MustNew(1, nil), objstore.WithNoopInstr(bucket), bucket.headerDir, Config{Version: BinaryFormatV2}, streamindex.SamplingConfig{Factor: 32}, log.NewNopLogger(), metrics)
 				if err != nil {
 					b.Fatal(err)
 				}

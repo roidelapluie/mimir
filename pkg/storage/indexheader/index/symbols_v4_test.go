@@ -23,7 +23,6 @@ import (
 	"github.com/thanos-io/objstore"
 
 	streamencoding "github.com/grafana/mimir/pkg/storage/indexheader/encoding"
-	"github.com/grafana/mimir/pkg/util/filepool"
 )
 
 func makeV4SymbolSection(symbols []string) (data []byte, offsets []int) {
@@ -52,11 +51,11 @@ func makeV4SymbolSection(symbols []string) (data []byte, offsets []int) {
 	return b.B, offsets
 }
 
-func v4SymbolFactory(t *testing.T, data []byte) *streamencoding.FilePoolDecbufFactory {
+func v4SymbolFactory(t *testing.T, data []byte) *streamencoding.FileDecbufFactory {
 	t.Helper()
 	filename := filepath.Join(t.TempDir(), "symbols")
 	require.NoError(t, os.WriteFile(filename, data, 0600))
-	factory := streamencoding.NewFilePoolDecbufFactory(filename, 0, filepool.NewFilePoolMetrics(nil))
+	factory := streamencoding.NewFileDecbufFactory(filename)
 	t.Cleanup(func() { require.NoError(t, factory.Close()) })
 	return factory
 }
@@ -83,7 +82,9 @@ func TestSparseValuesFromV4SymbolsTable(t *testing.T) {
 					require.Equal(t, count, gotCount)
 					require.Equal(t, len(expected), len(gotOffsets))
 					require.Equal(t, expected, gotOffsets)
-					reader, err := NewSymbolsTableReader(index.FormatV4, factory, offset, gotCount, gotOffsets)
+					sparseSymbols, err := NewSparseSymbols(gotCount, gotOffsets)
+					require.NoError(t, err)
+					reader, err := NewSymbolsTableReader(index.FormatV4, factory, offset, sparseSymbols)
 					require.NoError(t, err)
 					for i, expected := range symbols {
 						actual, err := reader.Lookup(uint32(i))
@@ -231,7 +232,7 @@ func TestSparseValuesFromV4SymbolsTableWideOffsets(t *testing.T) {
 			_, err = f.WriteAt(framed.B, tc.start+payloadEnd+4)
 			require.NoError(t, err)
 			require.NoError(t, f.Close())
-			factory := streamencoding.NewFilePoolDecbufFactory(filename, 0, filepool.NewFilePoolMetrics(nil))
+			factory := streamencoding.NewFileDecbufFactory(filename)
 			t.Cleanup(func() { require.NoError(t, factory.Close()) })
 			count, offsets, err := SparseValuesFromV4SymbolsTable(t.Context(), factory, int(tc.start), int(tc.start+payloadEnd+4+int64(framed.Len())), false)
 			require.NoError(t, err)
@@ -495,4 +496,19 @@ type zeroReader struct{}
 
 func (zeroReader) Read([]byte) (int, error) {
 	return 0, nil
+}
+
+func TestNewSparseSymbolsWideOffsets(t *testing.T) {
+	if strconv.IntSize < 64 {
+		t.Skip("requires 64-bit int")
+	}
+	wideOff := math.MaxUint32 + tableLengthFieldSize + 100
+	s, err := NewSparseSymbols(64, []int{12, wideOff})
+	require.NoError(t, err)
+	require.Equal(t, 64, s.Count())
+	require.Equal(t, 2, s.NumOffsets())
+	require.Equal(t, 12, s.tableOffset(0))
+	require.Equal(t, wideOff, s.tableOffset(1))
+	require.Nil(t, s.offsets)
+	require.Equal(t, []int{12, wideOff}, s.wide)
 }

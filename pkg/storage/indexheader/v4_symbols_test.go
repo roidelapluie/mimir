@@ -25,6 +25,7 @@ import (
 	"github.com/thanos-io/objstore"
 
 	streamencoding "github.com/grafana/mimir/pkg/storage/indexheader/encoding"
+	streamindex "github.com/grafana/mimir/pkg/storage/indexheader/index"
 	"github.com/grafana/mimir/pkg/storage/tsdb/block"
 )
 
@@ -105,7 +106,7 @@ func (b *shortRangeBucket) GetRange(ctx context.Context, name string, off, lengt
 	if err != nil || off != b.truncateOffset || length <= 1 {
 		return rc, err
 	}
-	var reader io.Reader = io.LimitReader(rc, length-1)
+	reader := io.LimitReader(rc, length-1)
 	if b.trailingErr != nil {
 		reader = &trailingErrReader{r: rc, remaining: length - 1, err: b.trailingErr}
 	}
@@ -229,7 +230,7 @@ func TestWriteBinary_V4SymbolValidationBeforePublication(t *testing.T) {
 				require.NoError(t, WriteBinary(ctx, emptyBkt, id, blockDir, version))
 
 				for _, verifyOnLoad := range []bool{false, true} {
-					r, err := NewStreamBinaryReader(ctx, id, emptyBkt, local, Config{Version: version, VerifyOnLoad: verifyOnLoad}, 32, log.NewNopLogger(), NewStreamBinaryReaderMetrics(nil))
+					r, err := NewStreamBinaryReader(ctx, id, emptyBkt, local, Config{Version: version, VerifyOnLoad: verifyOnLoad}, streamindex.SamplingConfig{Factor: 32}, log.NewNopLogger(), NewStreamBinaryReaderMetrics(nil))
 					require.NoError(t, err)
 					require.NoError(t, r.Close())
 				}
@@ -255,7 +256,7 @@ func TestLazyBinaryReader_V4SymbolValidationSurvivesReload(t *testing.T) {
 			logger := log.NewNopLogger()
 			metrics := NewStreamBinaryReaderMetrics(nil)
 			factory := func(ctx context.Context) (Reader, error) {
-				return NewStreamBinaryReader(ctx, id, bkt, dir, cfg, 32, logger, metrics)
+				return NewStreamBinaryReader(ctx, id, bkt, dir, cfg, streamindex.SamplingConfig{Factor: 32}, logger, metrics)
 			}
 			r, err := NewLazyBinaryReader(ctx, cfg, factory, logger, bkt, dir, id, NewLazyBinaryReaderMetrics(nil), nil, gate.NewNoop())
 			require.NoError(t, err)
@@ -476,7 +477,7 @@ func BenchmarkV4IndexHeaderSymbols(b *testing.B) {
 				b.Fatal(err)
 			}
 			for b.Loop() {
-				r, err := NewStreamBinaryReader(ctx, id, bkt, local, cfg, 32, logger, metrics)
+				r, err := NewStreamBinaryReader(ctx, id, bkt, local, cfg, streamindex.SamplingConfig{Factor: 32}, logger, metrics)
 				if err != nil {
 					b.Fatal(err)
 				}

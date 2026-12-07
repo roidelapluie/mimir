@@ -22,6 +22,7 @@ import (
 	"github.com/thanos-io/objstore"
 
 	streamencoding "github.com/grafana/mimir/pkg/storage/indexheader/encoding"
+	streamindex "github.com/grafana/mimir/pkg/storage/indexheader/index"
 	"github.com/grafana/mimir/pkg/storage/tsdb/block"
 )
 
@@ -66,7 +67,7 @@ func TestV4IndexHeaders(t *testing.T) {
 			t.Run(fmt.Sprintf("header-%d/staleSidecar-%v", version, staleSidecar), func(t *testing.T) {
 				local := t.TempDir()
 				for pass := 0; pass < 2; pass++ {
-					r, err := NewStreamBinaryReader(ctx, id, objstore.WithNoopInstr(bkt), local, Config{Version: version, VerifyOnLoad: true}, 32, log.NewNopLogger(), NewStreamBinaryReaderMetrics(nil))
+					r, err := NewStreamBinaryReader(ctx, id, objstore.WithNoopInstr(bkt), local, Config{Version: version, VerifyOnLoad: true}, streamindex.SamplingConfig{Factor: 32}, log.NewNopLogger(), NewStreamBinaryReaderMetrics(nil))
 					require.NoError(t, err)
 					gotVersion, err := r.IndexVersion(ctx)
 					require.NoError(t, err)
@@ -106,7 +107,7 @@ func TestV4IndexHeaders(t *testing.T) {
 				require.NoFileExists(t, filepath.Join(local, id.String(), block.SparseIndexHeaderFilename))
 				// Switching header formats reuses the existing V1 symbols section.
 				if version == BinaryFormatV1 {
-					migrated, err := NewStreamBinaryReader(ctx, id, objstore.WithNoopInstr(bkt), local, Config{Version: BinaryFormatV2, VerifyOnLoad: true}, 32, log.NewNopLogger(), NewStreamBinaryReaderMetrics(nil))
+					migrated, err := NewStreamBinaryReader(ctx, id, objstore.WithNoopInstr(bkt), local, Config{Version: BinaryFormatV2, VerifyOnLoad: true}, streamindex.SamplingConfig{Factor: 32}, log.NewNopLogger(), NewStreamBinaryReaderMetrics(nil))
 					require.NoError(t, err)
 					got, err := migrated.LookupSymbol(ctx, 1)
 					require.NoError(t, err)
@@ -174,7 +175,7 @@ func TestV4IndexHeaderRejectsCorruption(t *testing.T) {
 				bkt := objstore.NewInMemBucket()
 				id := ulid.MustNew(1, nil)
 				require.NoError(t, bkt.Upload(ctx, id.String()+"/index", bytes.NewReader(damaged)))
-				r, err := NewStreamBinaryReader(ctx, id, objstore.WithNoopInstr(bkt), t.TempDir(), Config{Version: version}, 32, log.NewNopLogger(), NewStreamBinaryReaderMetrics(nil))
+				r, err := NewStreamBinaryReader(ctx, id, objstore.WithNoopInstr(bkt), t.TempDir(), Config{Version: version}, streamindex.SamplingConfig{Factor: 32}, log.NewNopLogger(), NewStreamBinaryReaderMetrics(nil))
 				if tt.openError {
 					switch tt.name {
 					case "symbol-directory-checksum":
@@ -212,7 +213,7 @@ func TestV4EmptyIndexHeader(t *testing.T) {
 	require.NoError(t, bkt.Upload(ctx, id.String()+"/index", bytes.NewReader(raw)))
 	for _, version := range []int{BinaryFormatV1, BinaryFormatV2} {
 		t.Run(fmt.Sprint(version), func(t *testing.T) {
-			r, err := NewStreamBinaryReader(ctx, id, objstore.WithNoopInstr(bkt), t.TempDir(), Config{Version: version}, 32, log.NewNopLogger(), NewStreamBinaryReaderMetrics(nil))
+			r, err := NewStreamBinaryReader(ctx, id, objstore.WithNoopInstr(bkt), t.TempDir(), Config{Version: version}, streamindex.SamplingConfig{Factor: 32}, log.NewNopLogger(), NewStreamBinaryReaderMetrics(nil))
 			require.NoError(t, err)
 			names, err := r.LabelNames(ctx)
 			require.NoError(t, err)

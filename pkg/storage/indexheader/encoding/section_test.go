@@ -12,8 +12,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-
-	"github.com/grafana/mimir/pkg/util/filepool"
 )
 
 func TestNewDecbufAt64(t *testing.T) {
@@ -38,7 +36,7 @@ func TestNewDecbufAt64(t *testing.T) {
 			}
 			file := filepath.Join(t.TempDir(), "section")
 			require.NoError(t, os.WriteFile(file, data, 0600))
-			factory := NewFilePoolDecbufFactory(file, 0, filepool.NewFilePoolMetrics(nil))
+			factory := NewFileDecbufFactory(file)
 			t.Cleanup(func() { require.NoError(t, factory.Close()) })
 			d := NewDecbufAt64(t.Context(), factory, 3, table)
 			defer func() { require.NoError(t, d.Close()) }()
@@ -90,7 +88,7 @@ func TestNewDecbufAt64WideSection(t *testing.T) {
 				require.NoError(t, err)
 			}
 			require.NoError(t, f.Close())
-			factory := NewFilePoolDecbufFactory(filename, 0, filepool.NewFilePoolMetrics(nil))
+			factory := NewFileDecbufFactory(filename)
 			t.Cleanup(func() { require.NoError(t, factory.Close()) })
 			var checksumTable *crc32.Table
 			if tc.checksum {

@@ -17,17 +17,102 @@ import (
 	"github.com/grafana/mimir/pkg/storage/indexheader/indexheaderpb"
 )
 
+// SparseSymbols is the sampled in-memory representation of the symbols table:
+// the total number of symbols plus the encoded table offset of every symbolFactor-th symbol.
+// Offsets exceeding uint32 (possible in V4 symbol tables larger than 4 GiB) fall back to wide.
+type SparseSymbols struct {
+	count   int
+	offsets []uint32
+	wide    []int
+}
+
+// NewSparseSymbols builds a SparseSymbols from absolute table-relative symbol offsets.
+func NewSparseSymbols(count int, offsets []int) (SparseSymbols, error) {
+	s := SparseSymbols{count: count, offsets: make([]uint32, 0, len(offsets))}
+	for _, off := range offsets {
+		if len(s.wide) > 0 {
+			if off < 0 {
+				return SparseSymbols{}, fmt.Errorf("sparse index-header symbols table offset %d out of bounds", off)
+			}
+			s.wide = append(s.wide, off)
+			continue
+		}
+		if err := s.appendOffset(int64(off)); err != nil {
+			if off < 0 {
+				return SparseSymbols{}, err
+			}
+			s.wide = make([]int, len(s.offsets), len(offsets))
+			for i, compact := range s.offsets {
+				s.wide[i] = decodeTableOffset(compact)
+			}
+			s.offsets = nil
+			s.wide = append(s.wide, off)
+		}
+	}
+	return s, nil
+}
+
+// NumSampledSymbols returns the number of symbols the sparse representation retains in memory
+// for a symbols table holding totalSymbols symbols: every symbolFactor-th one.
+func NumSampledSymbols(totalSymbols int) int {
+	return (totalSymbols + symbolFactor - 1) / symbolFactor
+}
+
+// Count returns the total number of symbols in the table.
+func (s SparseSymbols) Count() int {
+	return s.count
+}
+
+// NumOffsets returns the number of sampled symbols.
+func (s SparseSymbols) NumOffsets() int {
+	if len(s.wide) > 0 {
+		return len(s.wide)
+	}
+	return len(s.offsets)
+}
+
+// tableOffset returns the offset of the i-th sampled symbol, relative to the start of the symbols table.
+func (s SparseSymbols) tableOffset(i int) int {
+	if len(s.wide) > 0 {
+		return s.wide[i]
+	}
+	return decodeTableOffset(s.offsets[i])
+}
+
+// appendOffset records a sampled symbol at the given offset relative to the start of the symbols table.
+func (s *SparseSymbols) appendOffset(tableOff int64) error {
+	if len(s.wide) > 0 {
+		if tableOff < 0 {
+			return fmt.Errorf("sparse index-header symbols table offset %d out of bounds", tableOff)
+		}
+		s.wide = append(s.wide, int(tableOff))
+		return nil
+	}
+	off, err := encodeTableOffset(tableOff, "symbols")
+	if err != nil {
+		return err
+	}
+	s.offsets = append(s.offsets, off)
+	return nil
+}
+
 func SparseValuesFromSymbolsTable(
 	ctx context.Context,
 	decbufFactory streamencoding.DecbufFactory,
 	tableOffset int,
 	doChecksum bool,
-) (allSymbolsCount int, sparseSymbolsOffsets []int, err error) {
+) (sparseSymbols SparseSymbols, err error) {
 	return SparseValuesFromSymbolsTableWithVersion(ctx, decbufFactory, tableOffset, doChecksum, index.FormatV2)
 }
 
 // SparseValuesFromSymbolsTableWithVersion samples symbols using the selected index framing.
-func SparseValuesFromSymbolsTableWithVersion(ctx context.Context, decbufFactory streamencoding.DecbufFactory, tableOffset int, doChecksum bool, version int) (allSymbolsCount int, sparseSymbolsOffsets []int, err error) {
+func SparseValuesFromSymbolsTableWithVersion(
+	ctx context.Context,
+	decbufFactory streamencoding.DecbufFactory,
+	tableOffset int,
+	doChecksum bool,
+	version int,
+) (sparseSymbols SparseSymbols, err error) {
 	var decbuf streamencoding.Decbuf
 	if version == index.FormatV4 {
 		var table *crc32.Table
@@ -43,7 +128,7 @@ func SparseValuesFromSymbolsTableWithVersion(ctx context.Context, decbufFactory 
 
 	defer runutil.CloseWithErrCapture(&err, &decbuf, "decode symbols table")
 	if err := decbuf.Err(); err != nil {
-		return -1, nil, fmt.Errorf("init symbol table decoding buffer: %w", decbuf.Err())
+		return SparseSymbols{}, fmt.Errorf("init symbol table decoding buffer: %w", decbuf.Err())
 	}
 
 	// Symbols table format:
@@ -62,54 +147,69 @@ func SparseValuesFromSymbolsTableWithVersion(ctx context.Context, decbufFactory 
 	// └──────────────────────────────────────────┘
 
 	// Get symbols count; decbuf has already consumed the len field.
-	allSymbolsCount = decbuf.Be32int()
-	if decbuf.Err() != nil || allSymbolsCount < 0 || allSymbolsCount > decbuf.Len()-crc32.Size {
-		return -1, nil, streamencoding.ErrInvalidSize
+	sparseSymbols.count = decbuf.Be32int()
+	if decbuf.Err() != nil || sparseSymbols.count < 0 || sparseSymbols.count > decbuf.Len()-crc32.Size {
+		return SparseSymbols{}, streamencoding.ErrInvalidSize
 	}
 
 	seen := 0
-	sparseSymbolsOffsets = make([]int, 0, 1+allSymbolsCount/symbolFactor)
-	for decbuf.Err() == nil && seen < allSymbolsCount {
+	sparseSymbols.offsets = make([]uint32, 0, NumSampledSymbols(sparseSymbols.count))
+	for decbuf.Err() == nil && seen < sparseSymbols.count {
 		if seen%symbolFactor == 0 {
-			sparseSymbolsOffsets = append(sparseSymbolsOffsets, decbuf.Offset())
+			off := int64(decbuf.Offset())
+			if err := sparseSymbols.appendOffset(off); err != nil {
+				if version != index.FormatV4 || off < 0 {
+					return SparseSymbols{}, err
+				}
+				sparseSymbols.wide = make([]int, len(sparseSymbols.offsets), NumSampledSymbols(sparseSymbols.count))
+				for i, compact := range sparseSymbols.offsets {
+					sparseSymbols.wide[i] = decodeTableOffset(compact)
+				}
+				sparseSymbols.offsets = nil
+				sparseSymbols.wide = append(sparseSymbols.wide, int(off))
+			}
 		}
 		decbuf.SkipUvarintBytes() // The symbol.
 		seen++
 	}
 
 	if decbuf.Err() != nil {
-		return -1, nil, decbuf.Err()
+		return SparseSymbols{}, decbuf.Err()
 	}
 
 	if version == index.FormatV4 && decbuf.Len() != crc32.Size {
-		return -1, nil, streamencoding.ErrInvalidSize
+		return SparseSymbols{}, streamencoding.ErrInvalidSize
 	}
-	return allSymbolsCount, sparseSymbolsOffsets, nil
+	return sparseSymbols, nil
 }
 
 // SparseSymbolsToProto loads the in-memory sparse symbols data into the protobuf format
-func SparseSymbolsToProto(allSymbolsCount int, sparseOffsets []int) *indexheaderpb.Symbols {
+func SparseSymbolsToProto(sparseSymbols SparseSymbols) *indexheaderpb.Symbols {
 	proto := &indexheaderpb.Symbols{}
 
-	offsets := make([]int64, len(sparseOffsets))
-	for i, offset := range sparseOffsets {
-		offsets[i] = int64(offset)
+	offsets := make([]int64, sparseSymbols.NumOffsets())
+	for i := range offsets {
+		offsets[i] = int64(sparseSymbols.tableOffset(i))
 	}
 
 	proto.Offsets = offsets
-	proto.SymbolsCount = int64(allSymbolsCount)
+	proto.SymbolsCount = int64(sparseSymbols.count)
 
 	return proto
 }
 
 // SparseSymbolsFromProto loads the protobuf format to in-memory sparse symbols data
-func SparseSymbolsFromProto(proto *indexheaderpb.Symbols) (allSymbolsCount int, sparseOffsets []int) {
-	allSymbolsCount = int(proto.SymbolsCount)
-	sparseOffsets = make([]int, len(proto.Offsets))
-
-	for i, offset := range proto.Offsets {
-		sparseOffsets[i] = int(offset)
+func SparseSymbolsFromProto(proto *indexheaderpb.Symbols) (SparseSymbols, error) {
+	sparseSymbols := SparseSymbols{
+		count:   int(proto.SymbolsCount),
+		offsets: make([]uint32, 0, len(proto.Offsets)),
 	}
 
-	return allSymbolsCount, sparseOffsets
+	for _, offset := range proto.Offsets {
+		if err := sparseSymbols.appendOffset(offset); err != nil {
+			return SparseSymbols{}, err
+		}
+	}
+
+	return sparseSymbols, nil
 }
